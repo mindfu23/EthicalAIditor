@@ -2,8 +2,7 @@
  * HuggingFace Service for EthicalAIditor
  *
  * Routes all cloud LLM requests through the Cloudflare Worker proxy,
- * which calls HuggingFace Inference API (Pro plan) server-side.
- * Falls back to direct HuggingFace API if user provides their own key.
+ * which calls our own model server (llm-api/).
  *
  * Supports PleIAs and BLOOM/BLOOMZ ethical AI models.
  *
@@ -21,27 +20,14 @@ import {
 } from './local-llm.js';
 
 const API_BASE = import.meta.env.VITE_CLOUDFLARE_WORKER_URL || '';
-const DEFAULT_MODEL = 'PleIAs/Pleias-1.2b-Preview';
+const DEFAULT_MODEL = 'PleIAs/Pleias-350m-Preview';
 
-// HuggingFace Inference API base URL (for direct calls with user's key)
-const HF_INFERENCE_URL = 'https://api-inference.huggingface.co/models';
-
-// Available models on HuggingFace Inference API
+// Models served by our own server (llm-api/). No Hugging Face provider hosts them as of 2026-12-02.
 export const HF_MODELS = {
-  'PleIAs/Pleias-1.2b-Preview': {
-    id: 'PleIAs/Pleias-1.2b-Preview',
-    name: 'Pleias 1.2B',
-    description: 'Ethical AI — more nuanced writing suggestions',
-  },
   'PleIAs/Pleias-350m-Preview': {
     id: 'PleIAs/Pleias-350m-Preview',
     name: 'Pleias 350M',
     description: 'Ethical AI — faster responses',
-  },
-  'bigscience/bloomz-1b7': {
-    id: 'bigscience/bloomz-1b7',
-    name: 'BLOOMZ 1.7B',
-    description: 'Ethical multilingual model (BigScience)',
   },
 };
 
@@ -186,7 +172,8 @@ function getTenantId() {
  * Get selected model from localStorage
  */
 function getSelectedModel() {
-  return localStorage.getItem('ethicalaiditor_model') || DEFAULT_MODEL;
+  const saved = localStorage.getItem('ethicalaiditor_model');
+  return saved && Object.hasOwn(HF_MODELS, saved) ? saved : DEFAULT_MODEL;
 }
 
 /**
@@ -231,15 +218,9 @@ export const chatWithLLM = async (messages, manuscriptContext = '', model = null
     return cleanResponse(response);
   };
 
-  // If no worker URL configured, fall back to direct HuggingFace call (requires user's API key)
   if (!API_BASE) {
-    const apiKey = localStorage.getItem('hf_api_key');
-    if (!apiKey) {
-      if (progressInterval) clearInterval(progressInterval);
-      throw new Error('Please configure the Cloudflare Worker URL or provide a HuggingFace API key in settings.');
-    }
-    const result = await directHuggingFaceCall(messages, selectedModel, apiKey, manuscriptContext);
-    return cleanupAndReturn(result);
+    if (progressInterval) clearInterval(progressInterval);
+    throw new Error('The AI server address is not configured (VITE_CLOUDFLARE_WORKER_URL).');
   }
 
   // Get tenant ID for logging
@@ -248,9 +229,9 @@ export const chatWithLLM = async (messages, manuscriptContext = '', model = null
     console.log('[Chat] Using tenant:', tenantId);
   }
 
-  // Call Cloudflare Worker (which proxies to HuggingFace Inference API)
+  // Call Cloudflare Worker (which calls the model server)
   try {
-    console.log(`[Chat] Calling HuggingFace Inference API via worker for ${selectedModel}...`);
+    console.log(`[Chat] Calling the model server via worker for ${selectedModel}...`);
     const response = await fetch(`${API_BASE}/api/huggingface`, {
       method: 'POST',
       headers: getAuthHeaders(),
@@ -288,54 +269,6 @@ export const chatWithLLM = async (messages, manuscriptContext = '', model = null
     throw error;
   }
 };
-
-/**
- * Direct HuggingFace Inference API call (fallback when worker not configured)
- */
-async function directHuggingFaceCall(messages, model, apiKey, manuscriptContext = '') {
-  let systemPrompt = 'You are an ethical AI writing assistant trained on legally licensed materials.';
-
-  if (manuscriptContext) {
-    systemPrompt += `\n\nManuscript context:\n${manuscriptContext.substring(0, 2000)}`;
-  }
-
-  const prompt = messages.map(m =>
-    `${m.role === 'user' ? '[INST]' : ''} ${m.content} ${m.role === 'user' ? '[/INST]' : ''}`
-  ).join('\n');
-
-  const fullPrompt = `${systemPrompt}\n\n${prompt}`;
-
-  const response = await fetch(`${HF_INFERENCE_URL}/${model}`, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      inputs: fullPrompt,
-      parameters: {
-        max_new_tokens: 500,
-        temperature: 0.7,
-        return_full_text: false,
-      },
-    }),
-  });
-
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({ error: 'HuggingFace API error' }));
-    if (response.status === 503) {
-      throw new Error('Model is loading on HuggingFace. Please try again in ~20 seconds.');
-    }
-    throw new Error(error.error || 'Failed to fetch from HuggingFace');
-  }
-
-  const result = await response.json();
-  // HF Inference API returns [{generated_text: "..."}]
-  if (Array.isArray(result)) {
-    return result[0]?.generated_text || '';
-  }
-  return result.generated_text || '';
-}
 
 /**
  * Get usage statistics from the API

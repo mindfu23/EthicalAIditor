@@ -22,14 +22,15 @@ index_name = "ethicalaiditor-vectors"
 binding = "AI"
 
 # Environment variables (set via: wrangler secret put <SECRET_NAME>)
-# HUGGINGFACE_API_KEY - Required for AI model inference
+# JWT_SECRET is mandatory: without it every route except health/models/info returns 503
 # JWT_SECRET - Required for tenant session signing (generate with: openssl rand -base64 32)
 # FRIENDLI_API_KEY - Optional: Server-side Friendli.ai API key for BLOOMZ models (allows anonymous users)
 # FRIENDLI_ENDPOINT_ID - Optional: Friendli endpoint ID (default: depwcl4sjq52lzu)
 
 [vars]
 ENVIRONMENT = "production"
-# LLM_API_URL = "https://llm-api-1097587800570.us-central1.run.app"
+# Model server (llm-api/ on Cloud Run). If a LLM_API_URL secret exists, delete it first: npx wrangler secret delete LLM_API_URL
+LLM_API_URL = "https://llm-api-1097587800570.us-central1.run.app"
 
 # Development settings
 [dev]

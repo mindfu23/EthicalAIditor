@@ -117,20 +117,47 @@ const QUOTA_LIMITS = {
 const SESSION_EXPIRY_DAYS = 30;
 
 // ============================================================
+// LLM BACKEND
+// ============================================================
+// The model runs on our own server (llm-api/, set LLM_API_URL). Hugging Face's old
+// api-inference host no longer exists, and as of 2026-12-02 no HF provider hosts these models.
+
+const DEFAULT_MODEL = 'PleIAs/Pleias-350m-Preview';
+const ALLOWED_MODELS = {
+  [DEFAULT_MODEL]: { name: 'Pleias 350M', description: 'Ethical AI, trained on openly licensed text' },
+};
+const GLOBAL_DAILY_CALLS = 200;      // all tenants together; anonymous sessions are free to create, so this is the real cap
+const MAX_CONTEXT_CHARS = 800;       // the server truncates input at 400 tokens, which would drop the user's message
+const MAX_MESSAGE_CHARS = 4000;
+const OLD_PUBLIC_SECRET = 'ethicalaiditor-dev-secret-change-in-production'; // was hardcoded in this public repo; never accept it
+
+async function callLLM(env, messages, manuscriptContext = '') {
+  if (!env.LLM_API_URL) return { ok: false, status: 503, error: 'AI server is not configured (LLM_API_URL)' };
+  try {
+    const response = await fetch(`${env.LLM_API_URL.replace(/\/$/, '')}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: messages.slice(-4).map(m => ({ role: m.role, content: String(m.content || '').slice(0, MAX_MESSAGE_CHARS) })),
+        manuscriptContext: String(manuscriptContext || '').slice(0, MAX_CONTEXT_CHARS),
+      }),
+      signal: AbortSignal.timeout(90000), // a cold start takes 30 s or more
+    });
+    if (!response.ok) return { ok: false, status: 502, error: `AI server error (${response.status})` };
+    const data = await response.json();
+    return { ok: true, status: 200, text: data.text || '' };
+  } catch (e) {
+    return { ok: false, status: 503, error: 'AI server is starting or unavailable. Please try again in about 30 seconds.' };
+  }
+}
+
+// ============================================================
 // MAIN WORKER
 // ============================================================
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-
-    // JWT secret from environment (set via: wrangler secret put JWT_SECRET)
-    const JWT_SECRET = env.JWT_SECRET || 'ethicalaiditor-dev-secret-change-in-production';
-
-    // HuggingFace Inference API (Pro plan)
-    const HF_INFERENCE_URL = 'https://api-inference.huggingface.co/models';
-    const HF_API_KEY = env.HUGGINGFACE_API_KEY;
-    const DEFAULT_HF_MODEL = 'PleIAs/Pleias-1.2b-Preview';
 
     // Smart CORS - allow production and localhost for development
     const ALLOWED_ORIGINS = [
@@ -154,6 +181,16 @@ export default {
     // Handle CORS preflight
     if (request.method === 'OPTIONS') {
       return new Response(null, { headers: corsHeaders });
+    }
+
+    // Fail closed: without a real signing secret, nothing that depends on tokens may run
+    const JWT_SECRET = env.JWT_SECRET;
+    const isPublicInfo = ['/', '/api', '/api/health', '/api/models'].includes(url.pathname);
+    if (!isPublicInfo && (!JWT_SECRET || JWT_SECRET === OLD_PUBLIC_SECRET)) {
+      return new Response(JSON.stringify({ error: 'Server not configured' }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      });
     }
 
     // ============================================================
@@ -387,6 +424,27 @@ export default {
       ).bind(tenantId, modelName, intent, promptHash, tokensInput, tokensOutput, latencyMs, success ? 1 : 0, errorMessage).run();
     }
 
+    // Gate for every AI call: valid tenant token, tenant quota and a global daily cap. Counts the call before it is made.
+    async function authorizeAI(req) {
+      const deny = (status, error, extra = {}) => ({
+        denied: new Response(JSON.stringify({ error, ...extra }), {
+          status,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        })
+      });
+      if (!env.DB) return deny(503, 'Usage limits unavailable');
+      const tenant = await getTenantFromRequest(req).catch(() => null);
+      if (!tenant?.tenant_id) return deny(401, 'Session required. Reload the page and try again.');
+      const quotaTier = tenant.quota_tier || 'anonymous';
+      const rate = await checkTenantRateLimit(tenant.tenant_id, quotaTier);
+      if (!rate.allowed) return deny(429, 'Rate limit exceeded', { quota_tier: quotaTier, quota_limit: rate.limit, remaining: 0 });
+      const used = await env.DB.prepare('SELECT COALESCE(SUM(calls_today), 0) AS n FROM tenant_rate_limits WHERE date = ?')
+        .bind(new Date().toISOString().split('T')[0]).first();
+      if (used.n >= GLOBAL_DAILY_CALLS) return deny(429, 'Daily limit for this service reached. Please try tomorrow.');
+      await incrementTenantUsage(tenant.tenant_id);
+      return { tenantId: tenant.tenant_id };
+    }
+
     // Health check
     if (url.pathname === '/api/health') {
       return new Response(JSON.stringify({ status: 'ok', timestamp: new Date().toISOString() }), {
@@ -394,49 +452,9 @@ export default {
       });
     }
 
-    // Debug endpoint - test VM connectivity
-    if (url.pathname === '/api/debug/vm') {
-      const results = {};
-
-      // Test HuggingFace Inference API
-      const controller1 = new AbortController();
-      const timeout1 = setTimeout(() => controller1.abort(), 10000);
-      try {
-        const start1 = Date.now();
-        const r1 = await fetch(`${HF_INFERENCE_URL}/${DEFAULT_HF_MODEL}`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${HF_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ inputs: 'Hello', parameters: { max_new_tokens: 1 } }),
-          signal: controller1.signal,
-        });
-        clearTimeout(timeout1);
-        results.huggingface = { ok: r1.ok, status: r1.status, time: Date.now() - start1 };
-      } catch (e) {
-        clearTimeout(timeout1);
-        results.huggingface = { error: e.message, name: e.name };
-      }
-
-      results.hf_api_key_configured = !!HF_API_KEY;
-
-      return new Response(JSON.stringify(results, null, 2), {
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-
     // Models endpoint - return available models
     if (url.pathname === '/api/models' && request.method === 'GET') {
-      return new Response(JSON.stringify({
-        models: {
-          'PleIAs/Pleias-1.2b-Preview': { name: 'Pleias 1.2B', description: 'Ethical AI — more nuanced writing suggestions' },
-          'PleIAs/Pleias-350m-Preview': { name: 'Pleias 350M', description: 'Ethical AI — faster responses' },
-          'bigscience/bloomz-1b7': { name: 'BLOOMZ 1.7B', description: 'Ethical multilingual model (BigScience)' },
-        },
-        default: 'PleIAs/Pleias-1.2b-Preview',
-        provider: 'huggingface-inference'
-      }), {
+      return new Response(JSON.stringify({ models: ALLOWED_MODELS, default: DEFAULT_MODEL, provider: 'self-hosted' }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }
       });
     }
@@ -454,232 +472,41 @@ export default {
       });
     }
 
-    // HuggingFace Inference API endpoint - main chat endpoint used by frontend
-    // Proxies to HuggingFace Inference API with server-side API key (Pro plan)
-    // Tenant-based rate limiting and inference logging
-    if (url.pathname === '/api/huggingface' && request.method === 'POST') {
+    // Main chat endpoint used by the frontend (the path name is historical), plus legacy generate/chat.
+    // The model is always chosen from the server's allowlist.
+    if (['/api/huggingface', '/api/generate', '/api/chat'].includes(url.pathname) && request.method === 'POST') {
       const startTime = Date.now();
-      let tenantId = null;
-      let quotaTier = 'anonymous';
-      let body;
-
       try {
-        body = await request.json();
-
-        // Extract tenant from Authorization header
-        const token = request.headers.get('Authorization')?.replace('Bearer ', '');
-        if (token) {
-          const tenant = await verifyJWT(token, JWT_SECRET);
-          if (tenant) {
-            tenantId = tenant.tenant_id;
-            quotaTier = tenant.quota_tier || 'anonymous';
-
-            // Check rate limit
-            const rateLimit = await checkTenantRateLimit(tenantId, quotaTier);
-            if (!rateLimit.allowed) {
-              return new Response(JSON.stringify({
-                error: 'Rate limit exceeded',
-                quota_tier: quotaTier,
-                quota_limit: rateLimit.limit,
-                remaining: 0,
-                hint: 'Sign up or upgrade to increase your quota'
-              }), {
-                status: 429,
-                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-              });
-            }
-          }
-        }
-
-        if (!HF_API_KEY) {
-          return new Response(JSON.stringify({
-            error: 'HuggingFace API key not configured on server',
-            hint: 'Server admin needs to set HUGGINGFACE_API_KEY secret via wrangler'
-          }), {
-            status: 503,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        // Convert messages array to prompt string
-        const messages = body.messages || [];
-        const manuscriptContext = body.manuscriptContext || '';
-        const intent = body.intent || 'chat';
-        const selectedModel = body.model || DEFAULT_HF_MODEL;
-
-        // Build system prompt
-        let systemPrompt = 'You are an ethical AI writing assistant trained on legally licensed materials.';
-        if (manuscriptContext) {
-          systemPrompt += `\n\nManuscript context:\n${manuscriptContext.substring(0, 2000)}`;
-        }
-
-        // Convert messages to prompt format
-        const messagePrompt = messages.map(m =>
-          `${m.role === 'user' ? '[INST]' : ''} ${m.content} ${m.role === 'user' ? '[/INST]' : ''}`
-        ).join('\n');
-
-        const fullPrompt = `${systemPrompt}\n\n${messagePrompt}`;
-        const promptHash = await sha256(fullPrompt);
-
-        console.log(`[HuggingFace] Calling ${selectedModel} via Inference API`);
-        console.log('Prompt length:', fullPrompt.length, 'Tenant:', tenantId || 'anonymous');
-
-        let llmResponse;
-        try {
-          llmResponse = await fetch(`${HF_INFERENCE_URL}/${selectedModel}`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${HF_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              inputs: fullPrompt,
-              parameters: {
-                max_new_tokens: 500,
-                temperature: 0.7,
-                return_full_text: false,
-              },
-            }),
-          });
-        } catch (fetchError) {
-          console.error('[HuggingFace] Fetch error:', fetchError);
-          const latency = Date.now() - startTime;
-
-          if (tenantId) {
-            await logInference(tenantId, selectedModel, intent, promptHash, fullPrompt.length, 0, latency, false, 'HF API timeout');
-          }
-
-          return new Response(JSON.stringify({
-            error: 'AI service temporarily unavailable. Please try again.',
-            details: 'HuggingFace Inference API timeout'
-          }), {
-            status: 503,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        if (!llmResponse.ok) {
-          const errorText = await llmResponse.text();
-          console.error('[HuggingFace] API error:', llmResponse.status, errorText);
-          const latency = Date.now() - startTime;
-
-          if (tenantId) {
-            await logInference(tenantId, selectedModel, intent, promptHash, fullPrompt.length, 0, latency, false, errorText.substring(0, 200));
-          }
-
-          // Model loading (HF returns 503 while model loads, typically 20-30s)
-          if (llmResponse.status === 503) {
-            return new Response(JSON.stringify({
-              error: 'Model is loading on HuggingFace. Please try again in ~20 seconds.',
-              details: 'Model loading',
-              status: 'loading'
-            }), {
-              status: 503,
-              headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-            });
-          }
-
-          return new Response(JSON.stringify({
-            error: 'HuggingFace API error',
-            details: errorText.substring(0, 200)
-          }), {
-            status: llmResponse.status,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-          });
-        }
-
-        const data = await llmResponse.json();
-
-        // HF Inference API returns an array: [{generated_text: "..."}]
-        let responseText = '';
-        if (Array.isArray(data)) {
-          responseText = data[0]?.generated_text || '';
-        } else {
-          responseText = data.generated_text || data[0]?.generated_text || '';
-        }
-
-        const latency = Date.now() - startTime;
-
-        // Log successful inference and increment usage
-        if (tenantId) {
-          await incrementTenantUsage(tenantId);
-          await logInference(tenantId, selectedModel, intent, promptHash, fullPrompt.length, responseText.length, latency, true, null);
-        }
-
-        console.log(`[HuggingFace] Response received in ${latency}ms`);
-
-        // Return in format frontend expects
-        return new Response(JSON.stringify({
-          text: responseText,
-          model: selectedModel,
-          provider: 'huggingface-inference',
-          tenant_id: tenantId,
-          latency_ms: latency
-        }), {
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      } catch (error) {
-        console.error('[HuggingFace] Endpoint error:', error);
-        const latency = Date.now() - startTime;
-
-        if (tenantId) {
-          await logInference(tenantId, 'unknown', 'chat', 'error', 0, 0, latency, false, error.message);
-        }
-
-        return new Response(JSON.stringify({
-          error: error.message || 'Internal server error',
-        }), {
-          status: 500,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      }
-    }
-
-    // Legacy generate/chat endpoint — now proxies to HF Inference API
-    if ((url.pathname === '/api/generate' || url.pathname === '/api/chat') && request.method === 'POST') {
-      try {
-        const body = await request.json();
+        const body = await request.json().catch(() => ({}));
         const prompt = body.prompt || body.message || body.content;
-        const model = body.model || DEFAULT_HF_MODEL;
-
-        if (!HF_API_KEY) {
-          return new Response(JSON.stringify({ error: 'HuggingFace API key not configured' }), {
-            status: 503,
+        const messages = Array.isArray(body.messages) ? body.messages : prompt ? [{ role: 'user', content: prompt }] : [];
+        if (!messages.length) {
+          return new Response(JSON.stringify({ error: 'No message provided' }), {
+            status: 400,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
         }
 
-        const llmResponse = await fetch(`${HF_INFERENCE_URL}/${model}`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${HF_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            inputs: prompt,
-            parameters: {
-              max_new_tokens: body.max_length || body.maxTokens || 200,
-              temperature: body.temperature || 0.7,
-              return_full_text: false,
-            },
-          }),
-        });
+        const auth = await authorizeAI(request);
+        if (auth.denied) return auth.denied;
 
-        const data = await llmResponse.json();
-        const generatedText = Array.isArray(data) ? (data[0]?.generated_text || '') : (data.generated_text || '');
+        const model = Object.hasOwn(ALLOWED_MODELS, body.model) ? body.model : DEFAULT_MODEL;
+        const intent = body.intent || 'chat';
+        const input = JSON.stringify(messages);
+        const result = await callLLM(env, messages, body.manuscriptContext);
+        const latency = Date.now() - startTime;
+        await logInference(auth.tenantId, model, intent, await sha256(input), input.length, (result.text || '').length, latency, result.ok, result.error || null)
+          .catch(e => console.error('[AI] Log error:', e.message));
 
-        return new Response(JSON.stringify({
-          generated_text: generatedText,
-          text: generatedText,
-          message: generatedText,
-          response: generatedText,
-        }), {
-          status: llmResponse.ok ? 200 : llmResponse.status,
+        return new Response(JSON.stringify(result.ok
+          ? { text: result.text, response: result.text, message: result.text, generated_text: result.text, model, provider: 'self-hosted', tenant_id: auth.tenantId, latency_ms: latency }
+          : { error: result.error }), {
+          status: result.status,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       } catch (error) {
-        console.error('Error:', error);
-        return new Response(JSON.stringify({ error: error.message }), {
+        console.error('[AI] Endpoint error:', error);
+        return new Response(JSON.stringify({ error: 'Internal server error' }), {
           status: 500,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
@@ -1650,27 +1477,19 @@ Respond with a JSON array of issues found. Each issue should have:
 
 If no issues found, respond with: []`;
 
-            const auditModel = DEFAULT_HF_MODEL;
-            const response = await fetch(`${HF_INFERENCE_URL}/${auditModel}`, {
-              method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${HF_API_KEY}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                inputs: auditPrompt,
-                parameters: {
-                  max_new_tokens: 500,
-                  temperature: 0.3,
-                  return_full_text: false,
-                },
-              }),
-            });
+            const auth = await authorizeAI(request);
+            if (auth.denied) return auth.denied; // stop here, so unread chunks aren't recorded as clean
+            const result = await callLLM(env, [{ role: 'user', content: auditPrompt }]);
+            if (!result.ok) {
+              return new Response(JSON.stringify({ error: result.error }), {
+                status: result.status,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+              });
+            }
 
-            if (response.ok) {
-              const data = await response.json();
-              const text = Array.isArray(data) ? (data[0]?.generated_text || '') : (data.generated_text || '');
-              
+            {
+              const text = result.text;
+
               // Try to parse findings
               const jsonMatch = text.match(/\[[\s\S]*?\]/);
               if (jsonMatch) {

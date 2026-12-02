@@ -8,33 +8,19 @@
 import React from 'react';
 import { Cpu } from 'lucide-react';
 
-// Models available on HuggingFace Inference API
+// Models served by our own server (llm-api/)
 const HF_MODELS = [
-  {
-    id: 'PleIAs/Pleias-1.2b-Preview',
-    name: 'Pleias 1.2B',
-    description: 'Ethical AI — more nuanced writing suggestions',
-    badge: 'HuggingFace',
-    available: true,
-  },
   {
     id: 'PleIAs/Pleias-350m-Preview',
     name: 'Pleias 350M',
-    description: 'Ethical AI — faster responses',
-    badge: 'HuggingFace',
-    available: true,
-  },
-  {
-    id: 'bigscience/bloomz-1b7',
-    name: 'BLOOMZ 1.7B',
-    description: 'Ethical multilingual model (BigScience)',
-    badge: 'HuggingFace',
+    description: 'Ethical AI, trained on openly licensed text',
+    badge: 'Self-hosted',
     available: true,
   },
 ];
 
 const AVAILABLE_MODELS = HF_MODELS;
-const DEFAULT_MODEL = 'PleIAs/Pleias-1.2b-Preview';
+const DEFAULT_MODEL = 'PleIAs/Pleias-350m-Preview';
 const STORAGE_KEY = 'ethicalaiditor_model';
 
 export function ModelSelector({ value, onChange }) {
